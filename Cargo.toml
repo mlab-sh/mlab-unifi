@@ -1,6 +1,6 @@
 [package]
 name = "mlab-unifi"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "CLI to talk to UniFi consoles (local Network Integration API) and the UniFi Site Manager cloud API"
 license = "MIT"
