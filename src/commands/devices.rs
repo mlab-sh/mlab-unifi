@@ -215,10 +215,8 @@ async fn posture(c: &Client, site: &str, rows: &mut [Value], allow_web: bool) ->
             .map(|d| firmware::assess(d))
             .unwrap_or_default();
 
-        for key in ["model"] {
-            if let Some(m) = r.get(key).and_then(Value::as_str) {
-                models.push(m.to_string());
-            }
+        if let Some(m) = r.get("model").and_then(Value::as_str) {
+            models.push(m.to_string());
         }
         if let Some(code) = by_mac
             .get(&mac)
