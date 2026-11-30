@@ -4,11 +4,18 @@ name: Release
 # release: tarballs for every target, a .deb and an .rpm for Linux, and a
 # Homebrew formula in this repo pointing at those assets.
 #
-# Manual trigger. The version is whatever Cargo.toml says, so a release is a
-# version bump, a commit, and a click.
+# The version is whatever Cargo.toml says. A release runs by hand, or on its own
+# when a push to main changes Cargo.toml to a version that has no tag yet.
 
 on:
   workflow_dispatch:
+  # A merged version bump releases on its own (caffeine maintenance PRs bump the patch).
+  # Only Cargo.toml counts: the formula commit below touches Formula/ and never retriggers.
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+
+concurrency: { group: release, cancel-in-progress: false }
 
 permissions:
   contents: write
@@ -49,6 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      exists: ${{ steps.v.outputs.exists }}
     steps:
       - uses: actions/checkout@v4
 
@@ -58,10 +66,19 @@ jobs:
           VERSION=$(awk -F '"' '/^version[[:space:]]*=/ {print $2; exit}' Cargo.toml)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Resolved version: $VERSION"
+          # A push that changes Cargo.toml without a version bump must not overwrite
+          # the assets of the release that already carries this tag.
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Tag v$VERSION already exists"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
   build:
     name: Build ${{ matrix.target }}
     needs: version
+    if: github.event_name != 'push' || needs.version.outputs.exists == 'false'
     strategy:
       fail-fast: false
       matrix:
