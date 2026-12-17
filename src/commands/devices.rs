@@ -124,6 +124,7 @@ struct Report {
     unknown: usize,
     advisories: usize,
     exploited: usize,
+    unchecked: usize,
     checked_advisories: bool,
     error: Option<String>,
 }
@@ -160,16 +161,25 @@ impl Report {
                     .to_string(),
             );
         } else if self.checked_advisories {
-            out.push(match (self.advisories, self.exploited) {
-                (0, _) => "no published advisory names these models. That is not the \
-                           same as unaffected: vendor data pins exact versions and often \
-                           omits the model entirely"
+            out.push(match (self.advisories, self.exploited, self.unchecked) {
+                (0, _, 0) => "no published advisory names these models. That is not the \
+                              same as unaffected: vendor data pins exact versions and often \
+                              omits the model entirely"
                     .to_string(),
-                (n, 0) => format!("{n} advisory(ies) name these models, to read, not a verdict"),
-                (n, k) => format!(
-                    "{n} advisory(ies) name these models, {k} of them known to be exploited"
+                (0, _, _) => "no published advisory covers the installed firmware".to_string(),
+                (n, 0, _) => format!("{n} advisory(ies) cover the installed firmware"),
+                (n, k, _) => format!(
+                    "{n} advisory(ies) cover the installed firmware, {k} of them known to be \
+                     exploited"
                 ),
             });
+            if self.unchecked > 0 {
+                out.push(format!(
+                    "{} more advisory(ies) name these models, version not checked: no range \
+                     the installed firmware can be compared to. To read, not a verdict",
+                    self.unchecked
+                ));
+            }
         }
         out
     }
@@ -269,13 +279,14 @@ async fn posture(c: &Client, site: &str, rows: &mut [Value], allow_web: bool) ->
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let hits = advisories::matching(list, &[model]);
-            report.advisories += hits.len();
-            report.exploited += hits.iter().filter(|a| a.in_kev).count();
-            obj.insert(
-                "advisories".into(),
-                json!(hits.iter().map(|a| a.id.clone()).collect::<Vec<_>>()),
-            );
+            let hits = advisories::for_device(list, &model, &p.version);
+            report.advisories += hits.applies.len();
+            report.exploited += hits.applies.iter().filter(|a| a.in_kev).count();
+            report.unchecked += hits.unchecked.len();
+            let ids =
+                |l: &[&advisories::Advisory]| l.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+            obj.insert("advisories".into(), json!(ids(&hits.applies)));
+            obj.insert("advisoriesUnchecked".into(), json!(ids(&hits.unchecked)));
         }
     }
 

@@ -12,7 +12,11 @@
 //!
 //! So matching is on product identity, and an empty result means "no advisory
 //! names this model", which is not the same as "this model is unaffected".
+//! Naming the model is not a verdict either: only an advisory whose CPE data
+//! for that exact model covers the installed firmware [`Verdict::Applies`];
+//! the rest are a reading list, shown as one, never counted as exploited.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -52,16 +56,143 @@ pub struct Advisory {
     pub in_kev: bool,
     #[serde(default)]
     pub affected_products: Vec<String>,
+    /// NVD's configuration tree, bounds intact. Empty when the record came
+    /// from a source without one: then the installed firmware cannot be checked.
+    #[serde(default)]
+    pub cpe_matches: Vec<CpeMatch>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct CpeMatch {
+    pub criteria: String,
+    #[serde(default)]
+    pub vulnerable: bool,
+    pub version_start_including: Option<String>,
+    pub version_start_excluding: Option<String>,
+    pub version_end_including: Option<String>,
+    pub version_end_excluding: Option<String>,
+}
+
+/// What an advisory naming the model says about the installed firmware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// A match for this model covers this firmware.
+    Applies,
+    /// The model is named, but no match decides this firmware: no CPE data for
+    /// the model, no bound, a bound that is not a version, or a pin to another
+    /// version (NVD pins the version a report was written against, which says
+    /// nothing about the others).
+    Unchecked,
+    /// Every match for this model is a range this firmware is outside.
+    Excluded,
+}
+
+/// Judge one advisory against a model and its installed firmware, the way
+/// mlab-mikrotik's `assess` does: a pin must equal, a range must hold on every
+/// bound, and anything that cannot be decided is never a finding.
+pub fn assess(a: &Advisory, model: &str, firmware: &str) -> Verdict {
+    let needle = normalize(model);
+    let mut decided = false;
+    let mut unclear = firmware.is_empty();
+    for m in a
+        .cpe_matches
+        .iter()
+        .filter(|m| m.vulnerable && product_is(&m.criteria, &needle))
+    {
+        decided = true;
+        if firmware.is_empty() {
+            break;
+        }
+        if let Some(pin) = m
+            .criteria
+            .split(':')
+            .nth(5)
+            .filter(|v| !matches!(*v, "" | "*" | "-"))
+        {
+            // A pin of `6.6.65` covers every build of it (`6.6.65.15248`); an
+            // installed version shorter than the pin is never padded to match.
+            let depth = pin.split('.').count();
+            let installed: Vec<&str> = firmware.split('.').take(depth).collect();
+            if compare(&installed.join("."), pin) == Ordering::Equal {
+                return Verdict::Applies;
+            }
+            unclear = true;
+            continue;
+        }
+        let bounds: Vec<(&str, &String)> = [
+            (">=", &m.version_start_including),
+            (">", &m.version_start_excluding),
+            ("<=", &m.version_end_including),
+            ("<", &m.version_end_excluding),
+        ]
+        .into_iter()
+        .filter_map(|(l, v)| v.as_ref().map(|v| (l, v)))
+        .collect();
+        if bounds.is_empty() || bounds.iter().any(|(_, b)| !is_version(b)) {
+            unclear = true;
+            continue;
+        }
+        if bounds.iter().all(|(l, b)| {
+            let o = compare(firmware, b);
+            match *l {
+                ">=" => o != Ordering::Less,
+                ">" => o == Ordering::Greater,
+                "<=" => o != Ordering::Greater,
+                _ => o == Ordering::Less,
+            }
+        }) {
+            return Verdict::Applies;
+        }
+    }
+    if !decided || unclear {
+        Verdict::Unchecked
+    } else {
+        Verdict::Excluded
+    }
+}
+
+/// Whether a CPE names exactly this model (`…:ui:udm_pro_firmware:…` for
+/// `UDM Pro`), not merely one whose name starts the same (`udm_pro_se`).
+fn product_is(criteria: &str, needle: &str) -> bool {
+    let product = criteria.split(':').nth(4).unwrap_or_default();
+    !needle.is_empty() && normalize(product.trim_end_matches("_firmware")) == needle
+}
+
+fn is_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.')
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn compare(a: &str, b: &str) -> Ordering {
+    crate::enrich::firmware::compare(a, b)
+}
+
+/// The advisories naming one device's model, split by the installed firmware.
+#[derive(Default)]
+pub struct ForDevice<'a> {
+    /// Cover the installed firmware: findings.
+    pub applies: Vec<&'a Advisory>,
+    /// Name the model, firmware not checked: a reading list.
+    pub unchecked: Vec<&'a Advisory>,
+}
+
+pub fn for_device<'a>(list: &'a [Advisory], model: &str, firmware: &str) -> ForDevice<'a> {
+    let mut out = ForDevice::default();
+    for a in matching(list, &[model.to_string()]) {
+        match assess(a, model, firmware) {
+            Verdict::Applies => out.applies.push(a),
+            Verdict::Unchecked => out.unchecked.push(a),
+            Verdict::Excluded => {}
+        }
+    }
+    out
 }
 
 impl Advisory {
-    /// Everything a model name could appear in, normalized once.
+    /// Everything a model name could appear in.
     fn haystack(&self) -> String {
-        normalize(&format!(
-            "{} {}",
-            self.description,
-            self.affected_products.join(" ")
-        ))
+        format!("{} {}", self.description, self.affected_products.join(" "))
     }
 }
 
@@ -166,9 +297,10 @@ async fn fetch(http: &reqwest::Client, term: &str) -> Result<Vec<Advisory>, Stri
 
 /// Advisories naming any of `models`.
 ///
-/// Both sides are reduced to lowercase alphanumerics before matching, so
-/// `U6-LR` finds `U6-LR`, `u6 lr` and `u6lr` alike. Identifiers shorter than
-/// four characters are skipped: they match everything and mean nothing.
+/// Both sides are compared as lowercase alphanumerics, so `U6-LR` finds
+/// `U6-LR`, `u6 lr` and `u6lr` alike, but only on word boundaries: `UDM-Pro`
+/// does not find `UDMPROSE`. Identifiers shorter than four characters are
+/// skipped: they match everything and mean nothing.
 pub fn matching<'a>(list: &'a [Advisory], models: &[String]) -> Vec<&'a Advisory> {
     let needles: Vec<String> = models
         .iter()
@@ -183,7 +315,7 @@ pub fn matching<'a>(list: &'a [Advisory], models: &[String]) -> Vec<&'a Advisory
         .iter()
         .filter(|a| {
             let hay = a.haystack();
-            needles.iter().any(|n| hay.contains(n.as_str()))
+            needles.iter().any(|n| names(&hay, n))
         })
         .collect();
 
@@ -196,6 +328,33 @@ pub fn matching<'a>(list: &'a [Advisory], models: &[String]) -> Vec<&'a Advisory
         )
     });
     hits
+}
+
+/// Whether `hay` contains the normalized `needle` starting and ending on a
+/// word boundary (a non-alphanumeric or either end), punctuation inside it
+/// ignored.
+fn names(hay: &str, needle: &str) -> bool {
+    let chars: Vec<char> = hay.chars().collect();
+    let want: Vec<char> = needle.chars().collect();
+    let alnum = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric());
+    (0..chars.len()).any(|start| {
+        if !alnum(start) || (start > 0 && alnum(start - 1)) {
+            return false;
+        }
+        let (mut i, mut k) = (start, 0);
+        while k < want.len() && i < chars.len() {
+            if !alnum(i) {
+                i += 1;
+                continue;
+            }
+            if chars[i].to_lowercase().ne(std::iter::once(want[k])) {
+                return false;
+            }
+            i += 1;
+            k += 1;
+        }
+        k == want.len() && !alnum(i)
+    })
 }
 
 /// Lowercase alphanumerics only: model names are punctuated inconsistently on
@@ -265,6 +424,48 @@ mod tests {
             "two letters match half the corpus"
         );
         assert!(matching(&list, &[String::new()]).is_empty());
+    }
+
+    #[test]
+    fn a_model_is_matched_on_word_boundaries_not_as_a_substring() {
+        let list = vec![advisory("CVE-1", "Ubiquiti UDMPROSE 4.0.6", true, 9.8)];
+        assert!(matching(&list, &["UDM-Pro".into()]).is_empty());
+        let list = vec![advisory("CVE-2", "Ubiquiti UDM-Pro, 4.0.6", true, 9.8)];
+        assert_eq!(matching(&list, &["UDM Pro".into()]).len(), 1);
+    }
+
+    /// Naming the model is not a finding: only a CPE range for that exact
+    /// model covering the installed firmware is, and only that one can count
+    /// as exploited.
+    #[test]
+    fn only_an_advisory_whose_range_covers_the_firmware_applies() {
+        let cpe = |product: &str, end: &str| CpeMatch {
+            criteria: format!("cpe:2.3:o:ui:{product}:*:*:*:*:*:*:*:*"),
+            vulnerable: true,
+            version_end_excluding: Some(end.into()),
+            ..Default::default()
+        };
+        let mut fixed = advisory("CVE-fixed", "Ubiquiti UDM Pro flaw", true, 9.8);
+        fixed.cpe_matches = vec![cpe("udm_pro_firmware", "4.0.6")];
+        let mut sibling = advisory("CVE-se", "Ubiquiti UDM Pro flaw", true, 9.8);
+        sibling.cpe_matches = vec![cpe("udm_pro_se_firmware", "9.0")];
+        let prose = advisory("CVE-prose", "Ubiquiti UDM Pro flaw", true, 9.8);
+
+        let list = vec![fixed.clone(), sibling, prose];
+        let on_fixed = for_device(&list, "UDM Pro", "4.0.6.6754");
+        assert!(
+            on_fixed.applies.is_empty(),
+            "4.0.6 is the fix, not affected"
+        );
+        let ids: Vec<&str> = on_fixed.unchecked.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "model named, firmware not checked: {ids:?}");
+        assert!(
+            !ids.contains(&"CVE-fixed"),
+            "a range it is outside is dropped"
+        );
+
+        assert_eq!(assess(&fixed, "UDM Pro", "4.0.5.6000"), Verdict::Applies);
+        assert_eq!(assess(&fixed, "UDM Pro", ""), Verdict::Unchecked);
     }
 
     #[test]
